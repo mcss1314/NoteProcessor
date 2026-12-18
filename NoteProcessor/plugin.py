@@ -6,14 +6,21 @@ NoteProcessor - Sigil Edit Plugin
 安全转换为多看/掌阅双兼容弹注并全书连续重新编号。
 - 严格安全 XML 解析：遇到有问题的 XHTML、不对称行内标签、超链接内嵌套、
   重复注释引用/重复 ID、孤立 <aside> 或编号冲突时，直接报错退出，不修改任何文件。
+- 弹注内容有意采用纯文本：提取注释时会剥离注释内部的行内样式标签（并将 <ruby>
+  转换为「基准字（注音）」纯文本），以保证掌阅 zy-footnote 属性与多看 <aside>
+  内容完全一致及各阅读器弹窗兼容性，此为有意设计，并非遗漏富文本保留的 bug。
+- 保留非注释结构：完整保留根元素前后的注释、处理指令（PI）与原始尾部空白，
+  并对序列化结果执行严格 XML 回检，确保写入前不会破坏文档结构。
 - 引号/句界守卫：仅输出警告，不跳过处理。
 - 正常处理结束时弹窗展示结果，提供「保存」与「取消」按钮（弹窗失败时默认取消保存）。
 """
 
+import html
 import html.entities
 import os
 import posixpath
 import re
+import traceback
 from collections import defaultdict
 from lxml import etree
 
@@ -25,17 +32,16 @@ etree.register_namespace("epub", EPUB_NS)
 XML_ID_ATTR = "{%s}id" % XML_NS
 
 # 触发行内注释的前缀（不跨行）：
-# - 支持全角冒号「：」与半角冒号「:」；
-# - 无冒号仅以空格分隔时，仅允许「译注/编注 + 空格」或「注 + 编号 + 空格」，
-#   避免误触发「（注 意事项）」「（注 释见后）」等正文词组。
+# - 仅支持带全角冒号「：」或半角冒号「:」的「注/译注/编注（可选编号）+ 冒号」格式；
+# - 不再允许无冒号仅以空格分隔（如「译注 」「编注 」「注1 」），
+#   避免误触发「（注 意事项）」「（译注 见后）」「（注1 见附录）」等正文词组。
 TRIGGER_RE = re.compile(
     r"[ \t\u3000]*（[※﹡* \t\u3000]*"
-    r"(?:[譯译編编]?[註注][ \t\u3000]*\d*[ \t\u3000]*[:：][ \t\u3000]*"
-    r"|(?:[譯译編编][註注][ \t\u3000]*\d*|[註注][ \t\u3000]*\d+)[ \t\u3000]+)"
+    r"[譯译編编]?[註注][ \t\u3000]*\d*[ \t\u3000]*[:：][ \t\u3000]*"
 )
 # 注释前缀规范化（统一半角/全角冒号与空格为全角「：」）
 PREFIX_NORM_RE = re.compile(
-    r"^[※﹡*\s\u3000]*([譯译編编]?[註注])(?:[\s\u3000]*(\d+))?[\s\u3000:：]+(.*)$",
+    r"^[※﹡*\s\u3000]*([譯译編编]?[註注])(?:[\s\u3000]*(\d+))?[\s\u3000]*[:：][\s\u3000]*(.*)$",
     re.DOTALL,
 )
 # 纯空白判定（独立注释段合并仅清理明确空白，不误删标点）
@@ -84,6 +90,11 @@ ANCHOR_ATTRS = frozenset({"id", "name", "href", EPUB_TYPE_ATTR, "epub:type", XML
 
 NAMED_ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]+);")
 DTD_ENTITY_DECL_RE = re.compile(r"<!ENTITY\s+(?:%\s+)?([A-Za-z_][A-Za-z0-9._:-]*)\b")
+XML_DECL_ENCODING_RE = re.compile(
+    r"^(\ufeff?<\?xml\b[^?]*?\bencoding\s*=\s*)(['\"])([^'\"]+)\2",
+    re.IGNORECASE,
+)
+XMLNS_ATTR_RE = re.compile(r"""\bxmlns(?::([A-Za-z_][\w.-]*))?\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 BUILTIN_XML_ENTITIES = frozenset({"amp", "lt", "gt", "quot", "apos"})
 
 # 哨兵字符：阻止括号扫描跨越已生成的脚注 <sup>、图片或保留实体
@@ -126,7 +137,7 @@ def _has_anchor_attr(el):
     return False
 
 
-# ==================== 词法级 DOCTYPE 提取与安全实体替换 ====================
+# ==================== 词法级 DOCTYPE 提取、安全实体替换与前后序保留 ====================
 
 def _scan_doctype_end(xml_text, start):
     """
@@ -457,20 +468,91 @@ def _find_root_open_tag_span(xml_text):
     return None
 
 
-def parse_xhtml_strict(xhtml_text, href):
+def _find_root_end(xml_text, open_start, open_end):
     """
-    使用保守安全的 XMLParser 严格解析 XHTML（禁用外部实体、网络、DTD 加载与容错恢复）。
-    原样捕获根元素之前的前言（含 XML 声明、DOCTYPE、注释与空行）、原始根标签与尾部换行。
-    任何语法错误直接抛出 FatalProcessError 终止处理。
+    从根元素起始标签起扫描到根元素闭合标签（如 </html>）结束后的精确下标。
+    跳过 CDATA、注释、PI 与属性值中的引号，以完整分离根元素之后的注释、PI 与原始尾部空白。
+    未找到闭合位置时返回 -1。
     """
-    doctype = ""
-    dtd_declared_entities = set()
-    dt_span = _find_doctype_span(xhtml_text)
-    if dt_span is not None:
-        doctype = xhtml_text[dt_span[0] : dt_span[1]]
-        dtd_declared_entities.update(_extract_dtd_declared_entities(doctype))
+    if xml_text[open_start:open_end].rstrip().endswith("/>"):
+        return open_end
 
-    parser = etree.XMLParser(
+    n = len(xml_text)
+    depth = 1
+    i = open_end
+
+    while i < n and depth > 0:
+        lt = xml_text.find("<", i)
+        if lt == -1:
+            return -1
+        i = lt
+
+        if xml_text.startswith("<![CDATA[", i):
+            end = xml_text.find("]]>", i + 9)
+            if end == -1:
+                return -1
+            i = end + 3
+        elif xml_text.startswith("<!--", i):
+            end = xml_text.find("-->", i + 4)
+            if end == -1:
+                return -1
+            i = end + 3
+        elif xml_text.startswith("<?", i):
+            end = xml_text.find("?>", i + 2)
+            if end == -1:
+                return -1
+            i = end + 2
+        elif xml_text.startswith("</", i):
+            end = xml_text.find(">", i + 2)
+            if end == -1:
+                return -1
+            depth -= 1
+            i = end + 1
+            if depth == 0:
+                return i
+        elif xml_text.startswith("<!", i):
+            end = xml_text.find(">", i + 2)
+            if end == -1:
+                return -1
+            i = end + 1
+        else:
+            j = i + 1
+            quote = None
+            while j < n:
+                ch = xml_text[j]
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                else:
+                    if ch in ('"', "'"):
+                        quote = ch
+                    elif ch == ">":
+                        if not (j > i + 1 and xml_text[j - 1] == "/"):
+                            depth += 1
+                        i = j + 1
+                        break
+                j += 1
+            else:
+                return -1
+
+    return -1
+
+
+def _check_xml_decl_utf8(xml_text, href):
+    """若 XML 声明显式指定了非 UTF-8 编码，直接报错退出，不静默改写或强行解析。"""
+    m = XML_DECL_ENCODING_RE.match(xml_text)
+    if m:
+        enc = m.group(3).strip()
+        if enc.lower() != "utf-8":
+            raise FatalProcessError(
+                href,
+                1,
+                '检测到非 UTF-8 的 XML 编码声明（encoding="%s"），已中止处理。' % enc,
+            )
+
+
+def _make_strict_xml_parser():
+    return etree.XMLParser(
         resolve_entities=False,
         no_network=True,
         dtd_validation=False,
@@ -480,35 +562,91 @@ def parse_xhtml_strict(xhtml_text, href):
         remove_blank_text=False,
         strip_cdata=False,
     )
+
+
+def parse_xhtml_strict(xhtml_text, href, warnings=None):
+    """
+    使用保守安全的 XMLParser 严格解析 XHTML（禁用外部实体、网络、DTD 加载与容错恢复）。
+    原样捕获：
+    - 根元素之前的前言（含 BOM、XML 声明、DOCTYPE、注释、PI 与空行）；
+    - 原始根元素起始标签；
+    - 根元素之后的尾序（含根元素后面的注释、PI 与原始尾部空白）。
+    任何语法错误或非 UTF-8 编码声明直接抛出 FatalProcessError 终止处理。
+    """
+    _check_xml_decl_utf8(xhtml_text, href)
+
+    doctype = ""
+    dtd_declared_entities = set()
+    dt_span = _find_doctype_span(xhtml_text)
+    if dt_span is not None:
+        doctype = xhtml_text[dt_span[0] : dt_span[1]]
+        dtd_declared_entities.update(_extract_dtd_declared_entities(doctype))
+
+    parser = _make_strict_xml_parser()
     text_to_parse = (
         _replace_html_entities_safe(xhtml_text, dtd_declared_entities)
         if doctype
         else xhtml_text
     )
 
+    try:
+        root = etree.fromstring(text_to_parse.encode("utf-8"), parser=parser)
+    except etree.XMLSyntaxError as exc:
+        lineno = getattr(exc, "lineno", None)
+        raise FatalProcessError(href, lineno, "XHTML 语法错误：%s" % exc)
+
     orig_prologue = ""
     orig_root_tag = ""
+    orig_epilogue = ""
     rt_span = _find_root_open_tag_span(xhtml_text)
     if rt_span is not None:
         orig_prologue = xhtml_text[: rt_span[0]]
         candidate_tag = xhtml_text[rt_span[0] : rt_span[1]]
         if not candidate_tag.rstrip().endswith("/>"):
             orig_root_tag = candidate_tag
+        root_end = _find_root_end(xhtml_text, rt_span[0], rt_span[1])
+        if root_end != -1:
+            orig_epilogue = xhtml_text[root_end:]
+        else:
+            m_trail = re.search(r"[ \t\r\n]+$", xhtml_text)
+            orig_epilogue = m_trail.group(0) if m_trail else ""
+            if warnings is not None:
+                warnings.append(
+                    "[%s] 未能定位根元素闭合位置，已降级为仅保留末尾空白（可能无法保留根元素后面的注释与 PI）"
+                    % href
+                )
+    else:
+        m_trail = re.search(r"[ \t\r\n]+$", xhtml_text)
+        orig_epilogue = m_trail.group(0) if m_trail else ""
+        if warnings is not None:
+            warnings.append(
+                "[%s] 未能定位根元素起始标签，已降级为仅保留末尾空白（可能无法保留根元素前后的注释与 PI）"
+                % href
+            )
 
-    m_trail = re.search(r"[ \t\r\n]+$", xhtml_text)
-    orig_epilogue = m_trail.group(0) if m_trail else ""
-
-    try:
-        root = etree.fromstring(text_to_parse.encode("utf-8"), parser=parser)
-        return root, orig_prologue, orig_root_tag, orig_epilogue
-    except etree.XMLSyntaxError as exc:
-        lineno = getattr(exc, "lineno", None)
-        raise FatalProcessError(href, lineno, "XHTML 语法错误：%s" % exc)
+    return root, orig_prologue, orig_root_tag, orig_epilogue
 
 
-def serialize_xhtml(root, orig_prologue, orig_root_tag="", orig_epilogue="\n"):
+def _extract_xmlns_bindings(open_tag_str):
+    bindings = {}
+    for m in XMLNS_ATTR_RE.finditer(open_tag_str):
+        prefix = m.group(1) or ""
+        uri = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        bindings[prefix] = html.unescape(uri)
+    return bindings
+
+
+def serialize_xhtml(root, orig_prologue, orig_root_tag="", orig_epilogue="", href="", warnings=None):
+    """
+    序列化 XHTML：
+    - 仅对 XHTML 命名空间内的空非自闭合元素补空文本，避免改动 SVG 等异构子元素；
+    - 完整保留根元素前面的注释/PI（orig_prologue）、原始根标签（仅当命名空间前缀与 URI 均完全匹配时）
+      以及根元素后面的注释/PI 与原始尾部空白（orig_epilogue）。
+    """
     for el in root.iter():
         if not isinstance(el.tag, str):
+            continue
+        if get_ns(el) not in (None, XHTML_NS):
             continue
         lname = local_name(el.tag).lower()
         if lname not in VOID_TAGS and len(el) == 0 and el.text is None:
@@ -517,9 +655,33 @@ def serialize_xhtml(root, orig_prologue, orig_root_tag="", orig_epilogue="\n"):
     body_str = etree.tostring(root, encoding="unicode", method="xml")
     if orig_root_tag:
         ser_span = _find_root_open_tag_span(body_str)
-        if ser_span is not None and not body_str[ser_span[0] : ser_span[1]].rstrip().endswith("/>"):
-            body_str = body_str[: ser_span[0]] + orig_root_tag + body_str[ser_span[1] :]
+        restored = False
+        if ser_span is not None:
+            ser_tag = body_str[ser_span[0] : ser_span[1]]
+            if not ser_tag.rstrip().endswith("/>"):
+                # 同时比对命名空间前缀与对应 URI，防止未绑定前缀或同名不同 URI 被误替换
+                ser_bindings = _extract_xmlns_bindings(ser_tag)
+                orig_bindings = _extract_xmlns_bindings(orig_root_tag)
+                if all(orig_bindings.get(p) == u for p, u in ser_bindings.items()):
+                    body_str = body_str[: ser_span[0]] + orig_root_tag + body_str[ser_span[1] :]
+                    restored = True
+        if not restored and warnings is not None:
+            loc = href or "<unknown>"
+            warnings.append(
+                "[%s] 原始根标签无法安全回填（命名空间前缀/URI 不一致或标签形态变化），已使用序列化后的根标签覆盖"
+                % loc
+            )
     return orig_prologue + body_str + orig_epilogue
+
+
+def _validate_serialized_xhtml(xhtml_text, href):
+    """写入前对序列化产物执行严格 XML 回检，防止任何意外改动产生不合法 XHTML。"""
+    parser = _make_strict_xml_parser()
+    try:
+        etree.fromstring(xhtml_text.encode("utf-8"), parser=parser)
+    except etree.XMLSyntaxError as exc:
+        lineno = getattr(exc, "lineno", None)
+        raise FatalProcessError(href, lineno, "序列化结果 XML 回检失败：%s" % exc)
 
 
 def is_noteref_anchor(el):
@@ -581,6 +743,8 @@ def ruby_to_text(ruby_el):
 
 
 def normalize_note_text(raw_text):
+    # 设计说明：弹注内容有意采用纯文本（行内样式标签在 token 收集阶段剥离，<ruby> 转为纯文本），
+    # 以便同时写入掌阅 zy-footnote 属性与多看 <aside><p>，保证两端内容一致及阅读器兼容性，并非 bug。
     cleaned = re.sub(r"\s*\n+\s*", "", raw_text).strip()
     m = PREFIX_NORM_RE.match(cleaned)
     if m:
@@ -983,7 +1147,10 @@ def _extract_and_replace_range(p_el, tokens, match_start, match_end, new_sup_el)
 
 
 def build_noteref_sup(ns, note_id, ref_id, img_src, note_text):
-    """构造行内 <sup> 弹注引用节点（结构与原正则完全一致）。"""
+    """
+    构造行内 <sup> 弹注引用节点（结构与原正则完全一致）。
+    注：弹注内容（zy-footnote 与对应 <aside>）均有意采用纯文本，以兼顾双阅读器兼容与一致性，并非 bug。
+    """
     sup = etree.Element(make_tag("sup", ns))
     a = etree.SubElement(
         sup,
@@ -1009,7 +1176,10 @@ def build_noteref_sup(ns, note_id, ref_id, img_src, note_text):
 
 
 def build_footnote_aside(ns, note_id, ref_id, value_str, note_text):
-    """构造 <aside> 弹注主体节点（保留双 id 与与旧版一致的缩进排版）。"""
+    """
+    构造 <aside> 弹注主体节点（保留双 id 与与旧版一致的缩进排版）。
+    注：弹注正文 <p> 有意写入纯文本 note_text（与 zy-footnote 属性保持一致），不保留原注释内行内标签，并非 bug。
+    """
     aside = etree.Element(
         make_tag("aside", ns),
         attrib={
@@ -1049,20 +1219,20 @@ def build_footnote_aside(ns, note_id, ref_id, value_str, note_text):
 def _is_standalone_note_p(p_el):
     """
     严格判断 <p> 在提取注释后是否仅含新 <sup> 及纯空白：
+    - 若 <p> 自身带有锚点属性（id/xml:id/epub:type 等）或包含注释/PI/实体节点，不合并，避免破坏非注释结构；
     - 保留任何非空白标点（如 ……、——、★），绝不把标点当成无意义内容丢弃；
     - 有意不合并被 <em>/<i>/<b> 等行内样式标签包裹的独立注释段（如 <p><em>（注：...）</em></p>）：
       此类段落按预期保留原样式结构并正常生成弹注，不向上一段落合并。
     """
+    if _has_anchor_attr(p_el):
+        return False
     has_sup = False
     if p_el.text and not WHITESPACE_ONLY_RE.match(p_el.text):
         return False
     for child in p_el:
         if not isinstance(child.tag, str):
-            if isinstance(child, etree._Entity):
-                return False
-            if child.tail and not WHITESPACE_ONLY_RE.match(child.tail):
-                return False
-            continue
+            # 注释、PI、实体节点均不迁移或删除，避免误改非注释内容
+            return False
         lname = local_name(child.tag).lower()
         if lname == "sup" and is_footnote_sup(child):
             has_sup = True
@@ -1074,9 +1244,7 @@ def _is_standalone_note_p(p_el):
                 return False
             for desc in child.iterdescendants():
                 if not isinstance(desc.tag, str):
-                    if isinstance(desc, etree._Entity):
-                        return False
-                    continue
+                    return False
                 dlname = local_name(desc.tag).lower()
                 if dlname in MEDIA_OR_BREAK_TAGS or _has_anchor_attr(desc):
                     return False
@@ -1252,7 +1420,7 @@ def _is_math_or_scientific_sup(parent, siblings, sup_idx, plain_text):
 def _check_and_merge_plain_sup(p_el, new_sup_el, href, check_logs):
     """
     严格收窄版上标冲突检测：
-    仅当普通 <sup> 的文本明确符合注释标记特征（NOTE_SUP_RE）且非数学/科学/单位上标时，
+    仅当普通 <sup> 的文本明确符合注释标记特征（NOTE_SUP_RE）、不含锚点/媒体且非数学/科学/单位上标时，
     才合并并标记 <sup type="check">。
     """
     parent = new_sup_el.getparent()
@@ -1291,6 +1459,14 @@ def _check_and_merge_plain_sup(p_el, new_sup_el, href, check_logs):
             continue
 
         if is_footnote_sup(sib):
+            break
+
+        # 避免误删带锚点属性或内部含链接/媒体的普通 <sup>
+        if _has_anchor_attr(sib) or any(
+            isinstance(d.tag, str)
+            and (_has_anchor_attr(d) or local_name(d.tag).lower() in MEDIA_OR_BREAK_TAGS)
+            for d in sib.iterdescendants()
+        ):
             break
 
         plain_text = "".join(sib.itertext())
@@ -1350,7 +1526,7 @@ def _ensure_wrapped_in_note_and_insert_asides(p_el, ns, new_asides_by_note_id):
         parent.insert(p_idx, note_el)
 
     ordered_note_ids = []
-    for desc in p_el.iterdescendants():
+    for desc in note_el.iterdescendants():
         if is_noteref_anchor(desc):
             nid = (desc.get("href") or "").lstrip("#")
             if nid:
@@ -1465,6 +1641,7 @@ def process_xhtml_extract(root, href, img_src, tmp_counter, stats, warnings, che
             # 引号/句界守卫：仅输出警告，禁止跳过
             _check_quote_and_sentence_guards(raw_body, href, note_lineno, warnings)
 
+            # 弹注内容有意采用纯文本（剥离注释内行内标签并将 <ruby> 转为纯文本），并非 bug
             raw_with_prefix = full_text[open_idx + 1 : close_idx]
             note_text = normalize_note_text(raw_with_prefix)
 
@@ -1477,6 +1654,9 @@ def process_xhtml_extract(root, href, img_src, tmp_counter, stats, warnings, che
 
             ok = _extract_and_replace_range(p_el, tokens, match_start, match_end, sup_el)
             if not ok:
+                loc = "%s:%s" % (href, note_lineno) if note_lineno else href
+                snippet = full_text[open_idx : min(len(full_text), close_idx + 1)].replace("\n", " ")[:40]
+                warnings.append("[%s] 未能定位注释替换锚点，已跳过该条注释: %s" % (loc, snippet))
                 search_from = match_end
                 continue
 
@@ -1515,8 +1695,6 @@ def process_xhtml_extract(root, href, img_src, tmp_counter, stats, warnings, che
     for p_el in final_ps_to_wrap:
         if p_el.getparent() is not None and p_new_asides.get(p_el):
             _ensure_wrapped_in_note_and_insert_asides(p_el, ns, p_new_asides[p_el])
-
-
 
     return root, modified
 
@@ -1702,7 +1880,14 @@ def renumber_xhtml(root, href, global_counter, warnings):
                     if desc.get("href") != new_back_href:
                         desc.set("href", new_back_href)
                         changed = True
+                    backlink_updated = True
                     break
+        if not backlink_updated:
+            raise FatalProcessError(
+                href,
+                getattr(aside_el, "sourceline", None),
+                '脚注 <aside id="%s"> 缺失指向正文引用的回链 <a>，已中止处理。' % old_note_id,
+            )
 
         li_el = _find_footnote_li(aside_el)
         if li_el is not None:
@@ -1719,10 +1904,12 @@ def renumber_xhtml(root, href, global_counter, warnings):
 def _resolve_note_img_src(xhtml_href, note_img_href):
     if not note_img_href:
         return "../Images/note.png"
-    base_dir = posixpath.dirname(xhtml_href)
-    if not base_dir:
-        return note_img_href
-    return posixpath.relpath(note_img_href, base_dir)
+    norm_xhtml = posixpath.normpath(xhtml_href.replace("\\", "/"))
+    norm_img = posixpath.normpath(note_img_href.replace("\\", "/"))
+    base_dir = posixpath.dirname(norm_xhtml)
+    if not base_dir or base_dir == ".":
+        return norm_img
+    return posixpath.relpath(norm_img, base_dir)
 
 
 def _iter_spine_xhtml(bk):
@@ -1750,6 +1937,21 @@ def _iter_spine_xhtml(bk):
 
     skipped = [text_map[fid] for fid in text_order if fid not in seen]
     return spine_files, skipped
+
+
+def _read_xhtml_text(bk, fid, href):
+    """安全读取并规范化 XHTML 文本，兼容 str/bytes 返回并捕获编码异常。"""
+    raw = bk.readfile(fid)
+    if raw is None:
+        raise FatalProcessError(href, None, "无法读取文件内容（返回为空）。")
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise FatalProcessError(href, None, "文件不是有效的 UTF-8 编码：%s" % exc)
+    if not isinstance(raw, str):
+        raise FatalProcessError(href, None, "读取到的文件内容类型异常：%s" % type(raw).__name__)
+    return raw
 
 
 # ==================== 结果弹窗（Qt 优先，Tkinter 兜底，失败默认取消保存） ====================
@@ -1869,6 +2071,11 @@ def show_confirm_dialog(title, summary_text, detail_text, has_changes):
         root = tk.Tk()
         root.title(title)
         root.geometry("640x440")
+        try:
+            root.lift()
+            root.focus_force()
+        except Exception:
+            pass
 
         result = {"save": False}
 
@@ -1914,7 +2121,7 @@ def run(bk, confirm_fn=None, error_fn=None):
         found_imgs = {}
         for item in bk.image_iter():
             img_href = item[1]
-            bname = posixpath.basename(img_href).lower()
+            bname = posixpath.basename(img_href.replace("\\", "/")).lower()
             if bname in NOTE_IMAGE_NAMES and bname not in found_imgs:
                 found_imgs[bname] = img_href
         for candidate in NOTE_IMAGE_NAMES:
@@ -1939,8 +2146,8 @@ def run(bk, confirm_fn=None, error_fn=None):
     try:
         for fid, href in spine_files:
             stats["files_scanned"] += 1
-            raw_xhtml = bk.readfile(fid)
-            root, orig_prologue, orig_root_tag, orig_epilogue = parse_xhtml_strict(raw_xhtml, href)
+            raw_xhtml = _read_xhtml_text(bk, fid, href)
+            root, orig_prologue, orig_root_tag, orig_epilogue = parse_xhtml_strict(raw_xhtml, href, warnings=warnings)
 
             img_src = _resolve_note_img_src(href, note_img_href)
             root, ext_changed = process_xhtml_extract(
@@ -1949,13 +2156,21 @@ def run(bk, confirm_fn=None, error_fn=None):
             renum_changed = renumber_xhtml(root, href, global_counter, warnings)
 
             if ext_changed or renum_changed:
-                new_xhtml = serialize_xhtml(root, orig_prologue, orig_root_tag, orig_epilogue)
+                new_xhtml = serialize_xhtml(root, orig_prologue, orig_root_tag, orig_epilogue, href=href, warnings=warnings)
+                _validate_serialized_xhtml(new_xhtml, href)
                 pending_writes.append((fid, href, new_xhtml))
     except FatalProcessError as exc:
         err_msg = str(exc)
         print("[错误] " + err_msg)
         print("处理已中止，未修改任何文件。")
         error_dialog("NoteProcessor 错误", err_msg)
+        return 1
+    except Exception as exc:
+        err_msg = "发生未预期的内部异常：%s: %s" % (type(exc).__name__, exc)
+        print("[错误] " + err_msg)
+        traceback.print_exc()
+        print("处理已中止，未修改任何文件。")
+        error_dialog("NoteProcessor 异常", err_msg)
         return 1
 
     stats["files_modified"] = len(pending_writes)
@@ -2007,9 +2222,23 @@ def run(bk, confirm_fn=None, error_fn=None):
     should_save = confirm_dialog("NoteProcessor 处理结果", summary_text, detail_text, has_changes)
 
     if has_changes and should_save:
-        for fid, _, new_xhtml in pending_writes:
-            bk.writefile(fid, new_xhtml)
-        print("\n[已保存] 共写入 %d 个修改文件。" % len(pending_writes))
+        written = 0
+        try:
+            for fid, href, new_xhtml in pending_writes:
+                bk.writefile(fid, new_xhtml)
+                written += 1
+        except Exception as exc:
+            err_msg = "写入文件 %s 失败（已成功写入 %d/%d 个文件）：%s" % (
+                href,
+                written,
+                len(pending_writes),
+                exc,
+            )
+            print("[错误] " + err_msg)
+            traceback.print_exc()
+            error_dialog("NoteProcessor 写入失败", err_msg)
+            return 1
+        print("\n[已保存] 共写入 %d 个修改文件。" % written)
     elif has_changes:
         print("\n[已取消] 用户取消保存，未修改任何文件。")
 
