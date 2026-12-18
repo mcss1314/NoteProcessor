@@ -5,6 +5,6 @@
   <author>Gemini Pro</author>
   <description>自动将p标签内的行内注释转换为多看/掌阅双兼容弹注，并全书连续重新编号。</description>
   <engine>python3.4</engine>
-  <version>1.0.0</version>
+  <version>1.1.1</version>
   <oslist>osx,unx,win</oslist>
 </plugin>
